@@ -6,7 +6,7 @@ import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelconte
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { google } from "googleapis";
 import { z } from "zod";
-import { GmailService } from "./gmail-service.js";
+import { GmailService, OutgoingAttachment } from "./gmail-service.js";
 import { TokenStore } from "./token-store.js";
 import {
   GmailMcpAuthProvider,
@@ -119,6 +119,55 @@ function resolveAccounts(account: string): string[] {
 }
 
 // ---------------------------------------------------------------------------
+// Attachments — shared input schema and output helpers
+// ---------------------------------------------------------------------------
+
+const attachmentInput = z.object({
+  filename: z.string().min(1).describe("File name shown to the recipient, e.g. 'report.pdf'"),
+  content: z
+    .string()
+    .describe("File content: base64 (default), or plain text when encoding='text'"),
+  encoding: z
+    .enum(["base64", "text"])
+    .default("base64")
+    .describe("'base64' for any file (binary-safe); 'text' to pass plain UTF-8 text such as CSV"),
+  mime_type: z
+    .string()
+    .optional()
+    .describe("MIME type, e.g. 'application/pdf'; guessed from the file name when omitted"),
+});
+
+const attachmentsParam = z
+  .array(attachmentInput)
+  .optional()
+  .describe("Files to attach; the content is passed in the call. Up to 25 MB in total (Gmail limit).");
+
+function toOutgoingAttachments(
+  list: z.infer<typeof attachmentInput>[] | undefined
+): OutgoingAttachment[] | undefined {
+  if (!list || list.length === 0) return undefined;
+  return list.map((a) => ({
+    filename: a.filename,
+    content: a.content,
+    encoding: a.encoding,
+    mimeType: a.mime_type,
+  }));
+}
+
+const TEXT_MIME = /^(text\/|application\/(json|xml|csv|x-csv|javascript|x-yaml|yaml)|.*\+xml$|.*\+json$)/i;
+const IMAGE_MIME = /^image\/(png|jpeg|gif|webp)$/i;
+
+/** True when the bytes decode as UTF-8 without replacement characters. */
+function isUtf8(data: Buffer): boolean {
+  try {
+    new TextDecoder("utf-8", { fatal: true }).decode(data);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// ---------------------------------------------------------------------------
 // MCP server factory — registers all tools
 // ---------------------------------------------------------------------------
 
@@ -208,7 +257,7 @@ function createMcpServer(): McpServer {
   // ---- get_email ----
   server.tool(
     "get_email",
-    "Get the full content of a specific email including body, headers, and any unsubscribe links found.",
+    "Get the full content of a specific email including body, headers, any unsubscribe links found, and its attachments (part_id, filename, mime type, size). Download an attachment with get_attachment.",
     {
       account: z
         .string()
@@ -223,6 +272,71 @@ function createMcpServer(): McpServer {
           {
             type: "text" as const,
             text: JSON.stringify({ account, ...email }, null, 2),
+          },
+        ],
+      };
+    }
+  );
+
+  // ---- get_attachment ----
+  server.tool(
+    "get_attachment",
+    "Download one attachment of a received email. Select it by part_id (from get_email), or by filename; with neither, the message's only attachment is returned. Text files (txt, csv, json, xml, html...) come back as text, images (png, jpeg, gif, webp) as an image, anything else (pdf, xlsx, docx, zip...) as base64 in content_base64 - which can be passed straight to the attachments parameter of send_message, reply, forward or create_draft.",
+    {
+      account: z.string().describe("Email address of the account this message belongs to"),
+      message_id: z.string().describe("The Gmail message ID"),
+      part_id: z.string().optional().describe("Attachment part_id as listed by get_email (preferred)"),
+      filename: z.string().optional().describe("Attachment file name (case-insensitive), if part_id is not known"),
+      as: z
+        .enum(["auto", "base64"])
+        .default("auto")
+        .describe("'auto': text/image when possible, else base64; 'base64': always return content_base64"),
+      max_bytes: z
+        .number()
+        .min(1)
+        .max(25 * 1024 * 1024)
+        .default(5 * 1024 * 1024)
+        .describe("Refuse files larger than this many bytes (default 5 MB, up to 25 MB)"),
+    },
+    async ({ account, message_id, part_id, filename, as, max_bytes }) => {
+      const [email] = resolveAccounts(account);
+      const gmail = await getGmailServiceForAccount(email);
+      const file = await gmail.getAttachment(message_id, { partId: part_id, filename });
+      if (file.size > max_bytes) {
+        throw new Error(
+          `Attachment "${file.filename}" is ${file.size} bytes, over max_bytes=${max_bytes}. Raise max_bytes (up to 25 MB) to download it.`
+        );
+      }
+      const meta = {
+        account: email,
+        message_id,
+        part_id: file.partId,
+        filename: file.filename,
+        mime_type: file.mimeType,
+        size: file.size,
+      };
+
+      if (as === "auto" && TEXT_MIME.test(file.mimeType) && isUtf8(file.data)) {
+        return {
+          content: [
+            { type: "text" as const, text: JSON.stringify({ ...meta, returned_as: "text" }) },
+            { type: "text" as const, text: file.data.toString("utf8") },
+          ],
+        };
+      }
+      if (as === "auto" && IMAGE_MIME.test(file.mimeType)) {
+        return {
+          content: [
+            { type: "text" as const, text: JSON.stringify({ ...meta, returned_as: "image" }) },
+            { type: "image" as const, data: file.data.toString("base64"), mimeType: file.mimeType.toLowerCase() },
+          ],
+        };
+      }
+      return {
+        content: [
+          {
+            type: "text" as const,
+            text: JSON.stringify({ ...meta, returned_as: "base64", content_base64: file.data.toString("base64") }),
           },
         ],
       };
@@ -445,16 +559,23 @@ function createMcpServer(): McpServer {
       bcc: z.array(z.string()).optional().describe("BCC recipients"),
       subject: z.string().describe("Email subject"),
       body: z.string().describe("Plain-text email body"),
+      attachments: attachmentsParam,
     },
-    async ({ account, to, cc, bcc, subject, body }) => {
+    async ({ account, to, cc, bcc, subject, body, attachments }) => {
       const [email] = resolveAccounts(account);
       const gmail = await getGmailServiceForAccount(email);
-      const result = await gmail.sendMessage({ to, cc, bcc, subject, body });
+      const files = toOutgoingAttachments(attachments);
+      const result = await gmail.sendMessage({ to, cc, bcc, subject, body, attachments: files });
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ account: email, ...result, message: `Email sent to ${to.join(", ")}.` }),
+            text: JSON.stringify({
+              account: email,
+              ...result,
+              attachments: (files ?? []).map((f) => f.filename),
+              message: `Email sent to ${to.join(", ")}${files ? ` with ${files.length} attachment(s)` : ""}.`,
+            }),
           },
         ],
       };
@@ -473,16 +594,23 @@ function createMcpServer(): McpServer {
         .boolean()
         .default(false)
         .describe("Reply to all original recipients (To + Cc) instead of only the sender"),
+      attachments: attachmentsParam,
     },
-    async ({ account, message_id, body, reply_all }) => {
+    async ({ account, message_id, body, reply_all, attachments }) => {
       const [email] = resolveAccounts(account);
       const gmail = await getGmailServiceForAccount(email);
-      const result = await gmail.reply(message_id, body, email, reply_all);
+      const files = toOutgoingAttachments(attachments);
+      const result = await gmail.reply(message_id, body, email, reply_all, files);
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ account: email, ...result, message: `Reply sent in thread ${result.threadId}.` }),
+            text: JSON.stringify({
+              account: email,
+              ...result,
+              attachments: (files ?? []).map((f) => f.filename),
+              message: `Reply sent in thread ${result.threadId}${files ? ` with ${files.length} attachment(s)` : ""}.`,
+            }),
           },
         ],
       };
@@ -492,22 +620,42 @@ function createMcpServer(): McpServer {
   // ---- forward ----
   server.tool(
     "forward",
-    "Forward an existing email to other recipients, optionally with a note above the forwarded content. Sends immediately.",
+    "Forward an existing email to other recipients, optionally with a note above the forwarded content. The original attachments are forwarded too (set include_attachments=false to drop them); extra files can be added with attachments. Sends immediately.",
     {
       account: z.string().describe("Email address of the account the original message belongs to"),
       message_id: z.string().describe("The Gmail message ID to forward"),
       to: z.array(z.string()).min(1).describe("Recipient email addresses"),
+      cc: z.array(z.string()).optional().describe("CC recipients"),
+      bcc: z.array(z.string()).optional().describe("BCC recipients"),
       body: z.string().optional().describe("Optional note to include above the forwarded message"),
+      include_attachments: z
+        .boolean()
+        .default(true)
+        .describe("Forward the original message's attachments (default true)"),
+      attachments: attachmentsParam,
     },
-    async ({ account, message_id, to, body }) => {
+    async ({ account, message_id, to, cc, bcc, body, include_attachments, attachments }) => {
       const [email] = resolveAccounts(account);
       const gmail = await getGmailServiceForAccount(email);
-      const result = await gmail.forward(message_id, to, body);
+      const result = await gmail.forward(
+        message_id,
+        to,
+        body,
+        include_attachments,
+        toOutgoingAttachments(attachments) ?? [],
+        cc,
+        bcc
+      );
+      const n = result.attachmentsForwarded.length;
       return {
         content: [
           {
             type: "text" as const,
-            text: JSON.stringify({ account: email, ...result, message: `Email forwarded to ${to.join(", ")}.` }),
+            text: JSON.stringify({
+              account: email,
+              ...result,
+              message: `Email forwarded to ${to.join(", ")}${n ? ` with ${n} attachment(s)` : ""}.`,
+            }),
           },
         ],
       };
@@ -530,10 +678,12 @@ function createMcpServer(): McpServer {
         .optional()
         .describe("Gmail message ID to reply to; the draft is threaded under it"),
       reply_all: z.boolean().default(false).describe("When drafting a reply, include all original recipients"),
+      attachments: attachmentsParam,
     },
-    async ({ account, to, cc, bcc, subject, body, reply_to_message_id, reply_all }) => {
+    async ({ account, to, cc, bcc, subject, body, reply_to_message_id, reply_all, attachments }) => {
       const [email] = resolveAccounts(account);
       const gmail = await getGmailServiceForAccount(email);
+      const files = toOutgoingAttachments(attachments);
 
       let draftMessage;
       if (reply_to_message_id) {
@@ -550,7 +700,7 @@ function createMcpServer(): McpServer {
         draftMessage = { to, cc, bcc, subject: subject ?? "", body };
       }
 
-      const result = await gmail.createDraft(draftMessage);
+      const result = await gmail.createDraft({ ...draftMessage, attachments: files });
       return {
         content: [
           {
@@ -560,6 +710,7 @@ function createMcpServer(): McpServer {
               ...result,
               to: draftMessage.to,
               subject: draftMessage.subject,
+              attachments: (files ?? []).map((f) => f.filename),
               message: "Draft saved. It has NOT been sent — the user can review and send it from Gmail.",
             }),
           },
@@ -580,7 +731,9 @@ const app = express();
 // in rate limiting and for `secure` cookies.
 app.set("trust proxy", TRUST_PROXY);
 app.disable("x-powered-by");
-app.use(express.json());
+// Attachments travel base64-encoded inside MCP calls: 25 MB of files is ~34 MB
+// of JSON, so the default 100 kB body limit is raised.
+app.use(express.json({ limit: "40mb" }));
 app.use(express.urlencoded({ extended: true }));
 
 // ---------------------------------------------------------------------------

@@ -1,8 +1,41 @@
+import { randomBytes } from "node:crypto";
 import { google, gmail_v1 } from "googleapis";
 
 // ---------------------------------------------------------------------------
 // Types
 // ---------------------------------------------------------------------------
+
+/** Gmail rejects messages larger than 25 MB; attachments are checked against it. */
+export const MAX_ATTACHMENTS_BYTES = 25 * 1024 * 1024;
+
+/** A file to attach to an outgoing message. The content travels in the call itself. */
+export interface OutgoingAttachment {
+  filename: string;
+  /** File content: base64 (default) or plain UTF-8 text when encoding = "text". */
+  content: string;
+  encoding?: "base64" | "text";
+  /** MIME type; guessed from the file extension when omitted. */
+  mimeType?: string;
+}
+
+/** An attachment found on a received message. */
+export interface AttachmentInfo {
+  /** Stable id of the MIME part (e.g. "1", "0.2"); use it with get_attachment. */
+  partId: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  /** True when the part is shown inside the body (Content-ID / inline), e.g. a logo. */
+  inline: boolean;
+}
+
+export interface DownloadedAttachment {
+  partId: string;
+  filename: string;
+  mimeType: string;
+  size: number;
+  data: Buffer;
+}
 
 export interface EmailSummary {
   id: string;
@@ -26,6 +59,7 @@ export interface EmailDetail {
   labelIds: string[];
   headers: Record<string, string>;
   unsubscribeLinks: string[];
+  attachments: AttachmentInfo[];
 }
 
 export interface UnsubscribeResult {
@@ -46,6 +80,8 @@ export interface OutgoingMessage {
   inReplyTo?: string;
   /** References header chain for threading. */
   references?: string;
+  /** Files to attach. */
+  attachments?: OutgoingAttachment[];
 }
 
 export interface SentMessage {
@@ -76,10 +112,98 @@ export function encodeHeaderValue(value: string): string {
   return `=?UTF-8?B?${Buffer.from(clean, "utf8").toString("base64")}?=`;
 }
 
+const MIME_BY_EXT: Record<string, string> = {
+  pdf: "application/pdf",
+  txt: "text/plain",
+  csv: "text/csv",
+  tsv: "text/tab-separated-values",
+  html: "text/html",
+  htm: "text/html",
+  json: "application/json",
+  xml: "application/xml",
+  zip: "application/zip",
+  "7z": "application/x-7z-compressed",
+  rar: "application/vnd.rar",
+  png: "image/png",
+  jpg: "image/jpeg",
+  jpeg: "image/jpeg",
+  gif: "image/gif",
+  webp: "image/webp",
+  bmp: "image/bmp",
+  svg: "image/svg+xml",
+  tif: "image/tiff",
+  tiff: "image/tiff",
+  doc: "application/msword",
+  docx: "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  xls: "application/vnd.ms-excel",
+  xlsx: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ppt: "application/vnd.ms-powerpoint",
+  pptx: "application/vnd.openxmlformats-officedocument.presentationml.presentation",
+  rtf: "application/rtf",
+  eml: "message/rfc822",
+  ics: "text/calendar",
+  mp3: "audio/mpeg",
+  mp4: "video/mp4",
+};
+
+/** Guess a MIME type from a file name; falls back to application/octet-stream. */
+export function guessMimeType(filename: string): string {
+  const ext = filename.toLowerCase().match(/\.([a-z0-9]+)$/)?.[1] ?? "";
+  return MIME_BY_EXT[ext] ?? "application/octet-stream";
+}
+
+/** Senders often label files as application/octet-stream; prefer the type the file name implies. */
+export function effectiveMimeType(declared: string | null | undefined, filename: string | null | undefined): string {
+  const d = (declared ?? "").trim().toLowerCase();
+  if (d && d !== "application/octet-stream") return declared!;
+  return guessMimeType(filename ?? "");
+}
+
+/** Keep only the base name and drop characters that would break a MIME header. */
+function cleanFilename(name: string): string {
+  const base = name.split(/[\\/]/).pop() ?? "";
+  const clean = headerSafe(base).replace(/["]/g, "'");
+  return clean || "attachment";
+}
+
+/** Turn an attachment's content into bytes, validating base64 input. */
+export function decodeAttachmentContent(att: OutgoingAttachment): Buffer {
+  if ((att.encoding ?? "base64") === "text") return Buffer.from(att.content, "utf8");
+  // Accept data URLs and base64url as well as plain base64; ignore whitespace.
+  let b64 = att.content.replace(/^data:[^,]*;base64,/i, "").replace(/\s+/g, "");
+  b64 = b64.replace(/-/g, "+").replace(/_/g, "/");
+  if (!/^[A-Za-z0-9+/]*={0,2}$/.test(b64)) {
+    throw new Error(
+      `Attachment "${att.filename}": content is not valid base64. Use encoding="text" for plain text content.`
+    );
+  }
+  return Buffer.from(b64, "base64");
+}
+
+function wrapBase64(data: Buffer): string[] {
+  return data.toString("base64").match(/.{1,76}/g) ?? [""];
+}
+
+/** Content-Type / Content-Disposition parameters for a file name (RFC 2047 + RFC 2231). */
+function filenameParams(filename: string): { name: string; disposition: string } {
+  const clean = cleanFilename(filename);
+  // eslint-disable-next-line no-control-regex
+  if (/^[\x20-\x7e]*$/.test(clean)) {
+    return { name: `name="${clean}"`, disposition: `filename="${clean}"` };
+  }
+  const word = `=?UTF-8?B?${Buffer.from(clean, "utf8").toString("base64")}?=`;
+  const star = encodeURIComponent(clean).replace(/['()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return {
+    name: `name="${word}"`,
+    disposition: `filename="${word}"; filename*=UTF-8''${star}`,
+  };
+}
+
 /**
  * Build an RFC 2822 message and return it base64url-encoded, as required by
  * the Gmail API's `raw` field. Plain-text body, UTF-8, base64 transfer
- * encoding (safe for any content and line length).
+ * encoding (safe for any content and line length). With attachments the
+ * message becomes multipart/mixed: the text part first, then one part per file.
  */
 export function buildRawMessage(msg: OutgoingMessage): string {
   const lines: string[] = [];
@@ -96,12 +220,51 @@ export function buildRawMessage(msg: OutgoingMessage): string {
   if (msg.inReplyTo) lines.push(`In-Reply-To: ${headerSafe(msg.inReplyTo)}`);
   if (msg.references) lines.push(`References: ${headerSafe(msg.references)}`);
   lines.push("MIME-Version: 1.0");
+
+  const files = (msg.attachments ?? []).map((att) => ({
+    att,
+    data: decodeAttachmentContent(att),
+  }));
+  const total = files.reduce((n, f) => n + f.data.length, 0);
+  if (total > MAX_ATTACHMENTS_BYTES) {
+    throw new Error(
+      `Attachments total ${(total / 1048576).toFixed(1)} MB; Gmail's limit is 25 MB per message.`
+    );
+  }
+
+  // Wrap base64 body at 76 chars per RFC 2045
+  const bodyLines = wrapBase64(Buffer.from(msg.body, "utf8"));
+
+  if (files.length === 0) {
+    lines.push('Content-Type: text/plain; charset="UTF-8"');
+    lines.push("Content-Transfer-Encoding: base64");
+    lines.push("");
+    lines.push(...bodyLines);
+    return Buffer.from(lines.join("\r\n")).toString("base64url");
+  }
+
+  const boundary = `----=_Part_${randomBytes(12).toString("hex")}`;
+  lines.push(`Content-Type: multipart/mixed; boundary="${boundary}"`);
+  lines.push("");
+  lines.push("This is a multi-part message in MIME format.");
+  lines.push(`--${boundary}`);
   lines.push('Content-Type: text/plain; charset="UTF-8"');
   lines.push("Content-Transfer-Encoding: base64");
   lines.push("");
-  // Wrap base64 body at 76 chars per RFC 2045
-  const b64 = Buffer.from(msg.body, "utf8").toString("base64");
-  lines.push(...(b64.match(/.{1,76}/g) ?? [""]));
+  lines.push(...bodyLines);
+
+  for (const { att, data } of files) {
+    const mime = headerSafe(att.mimeType || guessMimeType(att.filename));
+    const p = filenameParams(att.filename);
+    lines.push(`--${boundary}`);
+    lines.push(`Content-Type: ${mime}; ${p.name}`);
+    lines.push(`Content-Disposition: attachment; ${p.disposition}`);
+    lines.push("Content-Transfer-Encoding: base64");
+    lines.push("");
+    lines.push(...wrapBase64(data));
+  }
+  lines.push(`--${boundary}--`);
+  lines.push("");
 
   return Buffer.from(lines.join("\r\n")).toString("base64url");
 }
@@ -241,6 +404,13 @@ export class GmailService {
 
     const body = this.extractBody(res.data.payload ?? {});
     const unsubscribeLinks = this.parseUnsubscribeLinks(headersMap, body);
+    const attachments = this.collectAttachmentParts(res.data.payload ?? {}).map((p) => ({
+      partId: p.partId ?? "",
+      filename: p.filename ?? "",
+      mimeType: effectiveMimeType(p.mimeType, p.filename),
+      size: p.body?.size ?? 0,
+      inline: this.isInlinePart(p),
+    }));
 
     return {
       id: res.data.id!,
@@ -254,7 +424,117 @@ export class GmailService {
       labelIds: res.data.labelIds ?? [],
       headers: headersMap,
       unsubscribeLinks,
+      attachments,
     };
+  }
+
+  // -----------------------------------------------------------------------
+  // get_attachment — download one attachment of a received message
+  // -----------------------------------------------------------------------
+
+  /**
+   * Find an attachment by part id (stable, preferred), by file name, or by a
+   * Gmail attachment id, and download its bytes. With no selector and a single
+   * attachment on the message, that one is returned.
+   */
+  async getAttachment(
+    messageId: string,
+    selector: { partId?: string; filename?: string; attachmentId?: string }
+  ): Promise<DownloadedAttachment> {
+    const res = await this.gmail.users.messages.get({
+      userId: "me",
+      id: messageId,
+      format: "full",
+    });
+    const parts = this.collectAttachmentParts(res.data.payload ?? {});
+    if (parts.length === 0) throw new Error(`Message ${messageId} has no attachments.`);
+
+    let part: gmail_v1.Schema$MessagePart | undefined;
+    if (selector.partId) {
+      part = parts.find((p) => p.partId === selector.partId);
+    } else if (selector.filename) {
+      const want = selector.filename.trim().toLowerCase();
+      part = parts.find((p) => (p.filename ?? "").toLowerCase() === want);
+    } else if (selector.attachmentId) {
+      part = parts.find((p) => p.body?.attachmentId === selector.attachmentId);
+    } else if (parts.length === 1) {
+      part = parts[0];
+    } else {
+      throw new Error(
+        `Message ${messageId} has ${parts.length} attachments; pass part_id or filename. Available: ` +
+          parts.map((p) => `${p.partId} "${p.filename}"`).join(", ")
+      );
+    }
+    if (!part) {
+      throw new Error(
+        `Attachment not found on message ${messageId}. Available: ` +
+          parts.map((p) => `${p.partId} "${p.filename}"`).join(", ")
+      );
+    }
+    return this.downloadPart(messageId, part);
+  }
+
+  /** All attachments of a message with their bytes (used by forward). */
+  private async downloadAllAttachments(messageId: string): Promise<DownloadedAttachment[]> {
+    const res = await this.gmail.users.messages.get({
+      userId: "me",
+      id: messageId,
+      format: "full",
+    });
+    const parts = this.collectAttachmentParts(res.data.payload ?? {});
+    const total = parts.reduce((n, p) => n + (p.body?.size ?? 0), 0);
+    if (total > MAX_ATTACHMENTS_BYTES) {
+      throw new Error(
+        `The original attachments total ${(total / 1048576).toFixed(1)} MB, over Gmail's 25 MB limit. ` +
+          "Forward with include_attachments=false instead."
+      );
+    }
+    const out: DownloadedAttachment[] = [];
+    for (const p of parts) out.push(await this.downloadPart(messageId, p));
+    return out;
+  }
+
+  private async downloadPart(
+    messageId: string,
+    part: gmail_v1.Schema$MessagePart
+  ): Promise<DownloadedAttachment> {
+    let data: Buffer;
+    if (part.body?.data) {
+      data = Buffer.from(part.body.data, "base64url");
+    } else if (part.body?.attachmentId) {
+      const att = await this.gmail.users.messages.attachments.get({
+        userId: "me",
+        messageId,
+        id: part.body.attachmentId,
+      });
+      data = Buffer.from(att.data.data ?? "", "base64url");
+    } else {
+      data = Buffer.alloc(0);
+    }
+    return {
+      partId: part.partId ?? "",
+      filename: part.filename ?? "",
+      mimeType: effectiveMimeType(part.mimeType, part.filename),
+      size: data.length,
+      data,
+    };
+  }
+
+  /** Every MIME part that carries a file (has a file name and content). */
+  private collectAttachmentParts(payload: gmail_v1.Schema$MessagePart): gmail_v1.Schema$MessagePart[] {
+    const out: gmail_v1.Schema$MessagePart[] = [];
+    const walk = (p: gmail_v1.Schema$MessagePart) => {
+      if (p.filename && (p.body?.attachmentId || p.body?.data)) out.push(p);
+      for (const child of p.parts ?? []) walk(child);
+    };
+    walk(payload);
+    return out;
+  }
+
+  private isInlinePart(part: gmail_v1.Schema$MessagePart): boolean {
+    const h = (name: string) =>
+      part.headers?.find((x) => x.name?.toLowerCase() === name)?.value ?? "";
+    return /^\s*inline/i.test(h("content-disposition")) || h("content-id") !== "";
   }
 
   // -----------------------------------------------------------------------
@@ -577,17 +857,33 @@ export class GmailService {
     messageId: string,
     body: string,
     selfEmail: string,
-    replyAll: boolean
+    replyAll: boolean,
+    attachments?: OutgoingAttachment[]
   ): Promise<SentMessage> {
-    return this.sendMessage(await this.composeReply(messageId, body, selfEmail, replyAll));
+    const msg = await this.composeReply(messageId, body, selfEmail, replyAll);
+    return this.sendMessage({ ...msg, attachments });
   }
 
   async forward(
     messageId: string,
     to: string[],
-    note: string | undefined
-  ): Promise<SentMessage> {
+    note: string | undefined,
+    includeAttachments: boolean = true,
+    extraAttachments: OutgoingAttachment[] = [],
+    cc?: string[],
+    bcc?: string[]
+  ): Promise<SentMessage & { attachmentsForwarded: string[] }> {
     const original = await this.getEmail(messageId);
+    const originals = includeAttachments ? await this.downloadAllAttachments(messageId) : [];
+    const attachments: OutgoingAttachment[] = [
+      ...originals.map((a) => ({
+        filename: a.filename,
+        content: a.data.toString("base64"),
+        encoding: "base64" as const,
+        mimeType: a.mimeType,
+      })),
+      ...extraAttachments,
+    ];
     const forwardedBlock = [
       "---------- Forwarded message ---------",
       `From: ${original.from}`,
@@ -598,12 +894,16 @@ export class GmailService {
       original.body,
     ].join("\n");
 
-    return this.sendMessage({
+    const sent = await this.sendMessage({
       to,
+      cc,
+      bcc,
       subject: prefixSubject(original.subject, "Fwd"),
       body: note ? `${note}\n\n${forwardedBlock}` : forwardedBlock,
       threadId: original.threadId,
+      attachments,
     });
+    return { ...sent, attachmentsForwarded: attachments.map((a) => a.filename) };
   }
 
   // -----------------------------------------------------------------------
