@@ -8,11 +8,13 @@ import { google, gmail_v1 } from "googleapis";
 /** Gmail rejects messages larger than 25 MB; attachments are checked against it. */
 export const MAX_ATTACHMENTS_BYTES = 25 * 1024 * 1024;
 
-/** A file to attach to an outgoing message. The content travels in the call itself. */
+/** A file to attach to an outgoing message: either `data` (bytes the server already has) or `content`. */
 export interface OutgoingAttachment {
   filename: string;
+  /** Raw bytes, e.g. fetched from another Gmail message. Takes precedence over `content`. */
+  data?: Buffer;
   /** File content: base64 (default) or plain UTF-8 text when encoding = "text". */
-  content: string;
+  content?: string;
   encoding?: "base64" | "text";
   /** MIME type; guessed from the file extension when omitted. */
   mimeType?: string;
@@ -56,6 +58,8 @@ export interface EmailDetail {
   date: string;
   snippet: string;
   body: string;
+  /** Whether `body` is plain text or the raw HTML of an HTML-only message. */
+  bodyFormat: "text" | "html";
   labelIds: string[];
   headers: Record<string, string>;
   unsubscribeLinks: string[];
@@ -168,6 +172,8 @@ function cleanFilename(name: string): string {
 
 /** Turn an attachment's content into bytes, validating base64 input. */
 export function decodeAttachmentContent(att: OutgoingAttachment): Buffer {
+  if (att.data) return att.data;
+  if (att.content === undefined) throw new Error(`Attachment "${att.filename}" has no content.`);
   if ((att.encoding ?? "base64") === "text") return Buffer.from(att.content, "utf8");
   // Accept data URLs and base64url as well as plain base64; ignore whitespace.
   let b64 = att.content.replace(/^data:[^,]*;base64,/i, "").replace(/\s+/g, "");
@@ -180,8 +186,95 @@ export function decodeAttachmentContent(att: OutgoingAttachment): Buffer {
   return Buffer.from(b64, "base64");
 }
 
-function wrapBase64(data: Buffer): string[] {
-  return data.toString("base64").match(/.{1,76}/g) ?? [""];
+/** Base64 wrapped at 76 chars per RFC 2045, as one string (a large file has too many lines to spread). */
+function wrapBase64(data: Buffer): string {
+  return (data.toString("base64").match(/.{1,76}/g) ?? [""]).join("\r\n");
+}
+
+const HTML_ENTITIES: Record<string, string> = {
+  amp: "&", lt: "<", gt: ">", quot: '"', apos: "'", nbsp: " ", copy: "\u00a9", reg: "\u00ae", trade: "\u2122",
+  ndash: "\u2013", mdash: "\u2014", hellip: "\u2026", bull: "\u2022", middot: "\u00b7", laquo: "\u00ab", raquo: "\u00bb",
+  lsquo: "\u2018", rsquo: "\u2019", ldquo: "\u201c", rdquo: "\u201d", euro: "\u20ac", pound: "\u00a3", deg: "\u00b0",
+  zwnj: "", zwj: "", shy: "",
+};
+
+function decodeEntities(text: string): string {
+  return text.replace(/&(#x[0-9a-f]{1,6}|#\d{1,7}|[a-z]{2,8});/gi, (whole, ref: string) => {
+    if (ref[0] === "#") {
+      const code = /^#x/i.test(ref) ? parseInt(ref.slice(2), 16) : parseInt(ref.slice(1), 10);
+      return code > 0 && code <= 0x10ffff ? String.fromCodePoint(code) : whole;
+    }
+    return HTML_ENTITIES[ref.toLowerCase()] ?? whole;
+  });
+}
+
+const BLOCK_TAGS = new Set([
+  "p", "div", "tr", "table", "ul", "ol", "h1", "h2", "h3", "h4", "h5", "h6",
+  "blockquote", "section", "article", "header", "footer", "pre", "br",
+]);
+
+/**
+ * Readable plain text from an HTML e-mail body (line breaks, lists, table cells
+ * and link targets kept). A single forward scan: mail is untrusted input, and
+ * backtracking regexes over a whole document can hang the server.
+ */
+export function htmlToText(html: string): string {
+  const lower = html.toLowerCase();
+  const out: string[] = [];
+  let link: { target: string; start: number } | null = null;
+  let pos = 0;
+
+  while (pos < html.length) {
+    const lt = html.indexOf("<", pos);
+    if (lt !== pos) {
+      out.push(decodeEntities(html.slice(pos, lt < 0 ? html.length : lt).replace(/\s+/g, " ")));
+      if (lt < 0) break;
+    }
+    if (lower.startsWith("<!--", lt)) {
+      const end = html.indexOf("-->", lt + 4);
+      if (end < 0) break;
+      pos = end + 3;
+      continue;
+    }
+    const gt = html.indexOf(">", lt);
+    if (gt < 0) break;
+    pos = gt + 1;
+    const tag = html.slice(lt + 1, Math.min(gt, lt + 8000));
+    const name = tag.match(/^\/?([a-z][a-z0-9]*)/i)?.[1].toLowerCase() ?? "";
+    const closing = tag[0] === "/";
+
+    if (!closing && (name === "style" || name === "script" || name === "title")) {
+      const end = lower.indexOf(`</${name}`, pos);
+      if (end < 0) break;
+      pos = end;
+    } else if (name === "a") {
+      if (link) {
+        const label = out.slice(link.start).join("").trim();
+        if (label && label.replace(/\/$/, "") !== link.target.replace(/\/$/, "")) out.push(` (${link.target})`);
+        link = null;
+      }
+      if (!closing) {
+        const m = tag.match(/\shref\s{0,5}=\s{0,5}(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i);
+        const href = decodeEntities(m?.[1] ?? m?.[2] ?? m?.[3] ?? "").trim();
+        if (/^(https?:|mailto:)/i.test(href)) link = { target: href.replace(/^mailto:/i, ""), start: out.length };
+      }
+    } else if (name === "li") {
+      if (!closing) out.push("\n- ");
+    } else if (name === "hr") {
+      out.push("\n----------\n");
+    } else if (name === "td" || name === "th") {
+      if (closing) out.push(" ");
+    } else if (BLOCK_TAGS.has(name)) {
+      out.push("\n");
+    }
+  }
+
+  return out
+    .join("")
+    .replace(/[^\S\n]+/g, " ")
+    .replace(/ ?\n ?/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
 }
 
 /** Content-Type / Content-Disposition parameters for a file name (RFC 2047 + RFC 2231). */
@@ -232,14 +325,13 @@ export function buildRawMessage(msg: OutgoingMessage): string {
     );
   }
 
-  // Wrap base64 body at 76 chars per RFC 2045
-  const bodyLines = wrapBase64(Buffer.from(msg.body, "utf8"));
+  const bodyBase64 = wrapBase64(Buffer.from(msg.body, "utf8"));
 
   if (files.length === 0) {
     lines.push('Content-Type: text/plain; charset="UTF-8"');
     lines.push("Content-Transfer-Encoding: base64");
     lines.push("");
-    lines.push(...bodyLines);
+    lines.push(bodyBase64);
     return Buffer.from(lines.join("\r\n")).toString("base64url");
   }
 
@@ -251,7 +343,7 @@ export function buildRawMessage(msg: OutgoingMessage): string {
   lines.push('Content-Type: text/plain; charset="UTF-8"');
   lines.push("Content-Transfer-Encoding: base64");
   lines.push("");
-  lines.push(...bodyLines);
+  lines.push(bodyBase64);
 
   for (const { att, data } of files) {
     const mime = headerSafe(att.mimeType || guessMimeType(att.filename));
@@ -261,7 +353,7 @@ export function buildRawMessage(msg: OutgoingMessage): string {
     lines.push(`Content-Disposition: attachment; ${p.disposition}`);
     lines.push("Content-Transfer-Encoding: base64");
     lines.push("");
-    lines.push(...wrapBase64(data));
+    lines.push(wrapBase64(data));
   }
   lines.push(`--${boundary}--`);
   lines.push("");
@@ -402,7 +494,7 @@ export class GmailService {
       if (h.name && h.value) headersMap[h.name] = h.value;
     }
 
-    const body = this.extractBody(res.data.payload ?? {});
+    const { body, format: bodyFormat } = this.extractBody(res.data.payload ?? {});
     const unsubscribeLinks = this.parseUnsubscribeLinks(headersMap, body);
     const attachments = this.collectAttachmentParts(res.data.payload ?? {}).map((p) => ({
       partId: p.partId ?? "",
@@ -421,6 +513,7 @@ export class GmailService {
       date: hdr("Date"),
       snippet: res.data.snippet ?? "",
       body,
+      bodyFormat,
       labelIds: res.data.labelIds ?? [],
       headers: headersMap,
       unsubscribeLinks,
@@ -866,24 +959,33 @@ export class GmailService {
 
   async forward(
     messageId: string,
-    to: string[],
-    note: string | undefined,
-    includeAttachments: boolean = true,
-    extraAttachments: OutgoingAttachment[] = [],
-    cc?: string[],
-    bcc?: string[]
-  ): Promise<SentMessage & { attachmentsForwarded: string[] }> {
+    opts: {
+      to: string[];
+      cc?: string[];
+      bcc?: string[];
+      /** Text above the forwarded message, or the whole text when includeOriginalBody is false. */
+      note?: string;
+      /** Replaces "Fwd: <original subject>". */
+      subject?: string;
+      includeOriginalBody?: boolean;
+      includeAttachments?: boolean;
+      extraAttachments?: OutgoingAttachment[];
+    }
+  ): Promise<SentMessage & { subject: string; attachmentsForwarded: string[] }> {
+    const { to, cc, bcc, note, includeOriginalBody = true, includeAttachments = true, extraAttachments = [] } = opts;
     const original = await this.getEmail(messageId);
     const originals = includeAttachments ? await this.downloadAllAttachments(messageId) : [];
     const attachments: OutgoingAttachment[] = [
       ...originals.map((a) => ({
         filename: a.filename,
-        content: a.data.toString("base64"),
-        encoding: "base64" as const,
+        data: a.data,
         mimeType: a.mimeType,
       })),
       ...extraAttachments,
     ];
+    if (!includeOriginalBody && !note?.trim() && attachments.length === 0) {
+      throw new Error("Nothing to forward: the original text is excluded, there is no body and there are no attachments.");
+    }
     const forwardedBlock = [
       "---------- Forwarded message ---------",
       `From: ${original.from}`,
@@ -891,57 +993,45 @@ export class GmailService {
       `Subject: ${original.subject}`,
       `To: ${original.to}`,
       "",
-      original.body,
+      original.bodyFormat === "html" ? htmlToText(original.body) : original.body,
     ].join("\n");
+    const defaultSubject = prefixSubject(original.subject, "Fwd");
+    const subject = opts.subject?.trim() || defaultSubject;
 
     const sent = await this.sendMessage({
       to,
       cc,
       bcc,
-      subject: prefixSubject(original.subject, "Fwd"),
-      body: note ? `${note}\n\n${forwardedBlock}` : forwardedBlock,
-      threadId: original.threadId,
+      subject,
+      body: !includeOriginalBody ? note ?? "" : note ? `${note}\n\n${forwardedBlock}` : forwardedBlock,
+      // Gmail threads by subject too, so a forward with its own subject starts a new conversation.
+      threadId: subject === defaultSubject ? original.threadId : undefined,
       attachments,
     });
-    return { ...sent, attachmentsForwarded: attachments.map((a) => a.filename) };
+    return { ...sent, subject, attachmentsForwarded: attachments.map((a) => a.filename) };
   }
 
   // -----------------------------------------------------------------------
   // Helpers
   // -----------------------------------------------------------------------
 
-  private extractBody(payload: gmail_v1.Schema$MessagePart): string {
-    // Prefer text/plain, fall back to text/html
-    if (payload.mimeType === "text/plain" && payload.body?.data) {
-      return Buffer.from(payload.body.data, "base64url").toString("utf-8");
-    }
+  /** The message text: text/plain if there is any, else the HTML. Attached files (parts with a name) are skipped. */
+  private extractBody(payload: gmail_v1.Schema$MessagePart): { body: string; format: "text" | "html" } {
+    const isBody = (part: gmail_v1.Schema$MessagePart, mimeType: string) =>
+      part.mimeType === mimeType && !part.filename && Boolean(part.body?.data);
+    const text = (part: gmail_v1.Schema$MessagePart) =>
+      Buffer.from(part.body!.data!, "base64url").toString("utf-8");
 
-    if (payload.mimeType === "text/html" && payload.body?.data) {
-      return Buffer.from(payload.body.data, "base64url").toString("utf-8");
+    for (const [mimeType, format] of [["text/plain", "text"], ["text/html", "html"]] as const) {
+      const part = [payload, ...(payload.parts ?? [])].find((p) => isBody(p, mimeType));
+      if (part) return { body: text(part), format };
     }
-
-    // Multipart: recurse
-    if (payload.parts) {
-      // Try text/plain first
-      for (const part of payload.parts) {
-        if (part.mimeType === "text/plain" && part.body?.data) {
-          return Buffer.from(part.body.data, "base64url").toString("utf-8");
-        }
-      }
-      // Fall back to text/html
-      for (const part of payload.parts) {
-        if (part.mimeType === "text/html" && part.body?.data) {
-          return Buffer.from(part.body.data, "base64url").toString("utf-8");
-        }
-      }
-      // Recurse into nested multipart
-      for (const part of payload.parts) {
-        const result = this.extractBody(part);
-        if (result) return result;
-      }
+    // Recurse into nested multipart
+    for (const part of payload.parts ?? []) {
+      const result = this.extractBody(part);
+      if (result.body) return result;
     }
-
-    return "";
+    return { body: "", format: "text" };
   }
 
   private parseUnsubscribeLinks(

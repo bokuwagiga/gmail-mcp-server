@@ -70,9 +70,10 @@ This Gmail MCP server turns any MCP-compatible AI client into a full-featured em
 | `remove_label` | Remove a label (by name) from one or more emails |
 | `unsubscribe_email` | Auto-unsubscribe from mailing lists and newsletters |
 | `batch_process` | Fetch a batch of emails for triage. Supports `account="all"` |
-| `send_message` | Send a new email (to/cc/bcc, subject, plain-text body) |
+| `get_attachment` | Download one attachment of a received message |
+| `send_message` | Send a new email (to/cc/bcc, subject, plain-text body, attachments) |
 | `reply` | Reply (or reply-all) to a message in its thread, with proper `In-Reply-To`/`References` headers |
-| `forward` | Forward a message to other recipients, optionally with a note |
+| `forward` | Forward a message with its attachments; optional note, own subject, or own text instead of the original |
 | `create_draft` | Save a draft instead of sending — new message or a threaded reply — for the user to review in Gmail |
 
 ---
@@ -335,8 +336,9 @@ Want to help make this better? Here are some open ideas:
 
 - [x] Add `send_message` tool for composing and sending emails
 - [x] Add `reply` / `forward` / `create_draft` tools
-- [ ] Add HTML bodies and attachments to outgoing messages
-- [ ] Add email attachment download support
+- [x] Add attachments to outgoing messages (new files, or by reference to a file already in Gmail)
+- [x] Add email attachment download support
+- [ ] Add HTML bodies to outgoing messages
 - [ ] Add `delete_email` tool
 - [x] Add `mark_as_read` / `mark_as_unread` tools
 - [x] Add `remove_label` tool

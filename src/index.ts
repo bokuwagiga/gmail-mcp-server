@@ -6,7 +6,7 @@ import { mcpAuthRouter, getOAuthProtectedResourceMetadataUrl } from "@modelconte
 import { requireBearerAuth } from "@modelcontextprotocol/sdk/server/auth/middleware/bearerAuth.js";
 import { google } from "googleapis";
 import { z } from "zod";
-import { GmailService, OutgoingAttachment } from "./gmail-service.js";
+import { GmailService, MAX_ATTACHMENTS_BYTES, OutgoingAttachment } from "./gmail-service.js";
 import { TokenStore } from "./token-store.js";
 import {
   GmailMcpAuthProvider,
@@ -123,10 +123,31 @@ function resolveAccounts(account: string): string[] {
 // ---------------------------------------------------------------------------
 
 const attachmentInput = z.object({
-  filename: z.string().min(1).describe("File name shown to the recipient, e.g. 'report.pdf'"),
+  message_id: z
+    .string()
+    .optional()
+    .describe(
+      "Attach a file that is already in Gmail: the ID of the message that holds it. The server copies the file itself, so do NOT download it or pass content. Use this instead of content whenever possible."
+    ),
+  part_id: z
+    .string()
+    .optional()
+    .describe("With message_id: the attachment's partId from get_email. Not needed if the message has one attachment"),
+  source_account: z
+    .string()
+    .optional()
+    .describe("With message_id: the connected account that holds that message, if it is not the sending account"),
+  filename: z
+    .string()
+    .min(1)
+    .optional()
+    .describe(
+      "File name shown to the recipient, e.g. 'report.pdf'. Required with content. With message_id + part_id it renames the file (default: the original name); with message_id alone it selects the attachment by name"
+    ),
   content: z
     .string()
-    .describe("File content: base64 (default), or plain text when encoding='text'"),
+    .optional()
+    .describe("Content of a file that is not in Gmail: base64 (default), or plain text when encoding='text'. Only for small files"),
   encoding: z
     .enum(["base64", "text"])
     .default("base64")
@@ -140,18 +161,47 @@ const attachmentInput = z.object({
 const attachmentsParam = z
   .array(attachmentInput)
   .optional()
-  .describe("Files to attach; the content is passed in the call. Up to 25 MB in total (Gmail limit).");
+  .describe(
+    "Files to attach. Each item is either a reference to an attachment already in Gmail (message_id, plus part_id if that message has several) or a new file (filename + content). Up to 25 MB in total (Gmail limit)."
+  );
 
-function toOutgoingAttachments(
-  list: z.infer<typeof attachmentInput>[] | undefined
-): OutgoingAttachment[] | undefined {
+/** Turn tool input into attachments, fetching files given by reference from Gmail. */
+async function toOutgoingAttachments(
+  list: z.infer<typeof attachmentInput>[] | undefined,
+  sendingAccount: string
+): Promise<OutgoingAttachment[] | undefined> {
   if (!list || list.length === 0) return undefined;
-  return list.map((a) => ({
-    filename: a.filename,
-    content: a.content,
-    encoding: a.encoding,
-    mimeType: a.mime_type,
-  }));
+  const out: OutgoingAttachment[] = [];
+  let fetched = 0;
+  for (const [i, a] of list.entries()) {
+    const label = `attachments[${i}]`;
+    if (a.message_id) {
+      if (a.content !== undefined) throw new Error(`${label}: give either message_id or content, not both.`);
+      const source = a.source_account ?? sendingAccount;
+      if (!tokenStore.hasAccount(source)) throw new Error(`${label}: source_account "${source}" is not connected.`);
+      const gmail = await getGmailServiceForAccount(source);
+      const file = await gmail.getAttachment(
+        a.message_id,
+        a.part_id ? { partId: a.part_id } : { filename: a.filename }
+      );
+      fetched += file.size;
+      if (fetched > MAX_ATTACHMENTS_BYTES) {
+        throw new Error(`Attachments total more than Gmail's limit of 25 MB per message (reached at ${label}).`);
+      }
+      out.push({
+        filename: (a.part_id && a.filename) || file.filename,
+        data: file.data,
+        mimeType: a.mime_type ?? file.mimeType,
+      });
+    } else {
+      if (a.content === undefined || !a.filename) {
+        throw new Error(`${label}: pass message_id (a file already in Gmail), or filename + content (a new file).`);
+      }
+      if (a.part_id || a.source_account) throw new Error(`${label}: part_id and source_account need message_id.`);
+      out.push({ filename: a.filename, content: a.content, encoding: a.encoding, mimeType: a.mime_type });
+    }
+  }
+  return out;
 }
 
 const TEXT_MIME = /^(text\/|application\/(json|xml|csv|x-csv|javascript|x-yaml|yaml)|.*\+xml$|.*\+json$)/i;
@@ -281,7 +331,7 @@ function createMcpServer(): McpServer {
   // ---- get_attachment ----
   server.tool(
     "get_attachment",
-    "Download one attachment of a received email. Select it by part_id (from get_email), or by filename; with neither, the message's only attachment is returned. Text files (txt, csv, json, xml, html...) come back as text, images (png, jpeg, gif, webp) as an image, anything else (pdf, xlsx, docx, zip...) as base64 in content_base64 - which can be passed straight to the attachments parameter of send_message, reply, forward or create_draft.",
+    "Download one attachment of a received email. Select it by part_id (from get_email), or by filename; with neither, the message's only attachment is returned. Text files (txt, csv, json, xml, html...) come back as text, images (png, jpeg, gif, webp) as an image, anything else (pdf, xlsx, docx, zip...) as base64 in content_base64. Use this to READ a file. To send a file on, do not download it: pass its message_id and part_id in the attachments parameter of send_message, reply, forward or create_draft.",
     {
       account: z.string().describe("Email address of the account this message belongs to"),
       message_id: z.string().describe("The Gmail message ID"),
@@ -564,7 +614,7 @@ function createMcpServer(): McpServer {
     async ({ account, to, cc, bcc, subject, body, attachments }) => {
       const [email] = resolveAccounts(account);
       const gmail = await getGmailServiceForAccount(email);
-      const files = toOutgoingAttachments(attachments);
+      const files = await toOutgoingAttachments(attachments, email);
       const result = await gmail.sendMessage({ to, cc, bcc, subject, body, attachments: files });
       return {
         content: [
@@ -599,7 +649,7 @@ function createMcpServer(): McpServer {
     async ({ account, message_id, body, reply_all, attachments }) => {
       const [email] = resolveAccounts(account);
       const gmail = await getGmailServiceForAccount(email);
-      const files = toOutgoingAttachments(attachments);
+      const files = await toOutgoingAttachments(attachments, email);
       const result = await gmail.reply(message_id, body, email, reply_all, files);
       return {
         content: [
@@ -620,32 +670,44 @@ function createMcpServer(): McpServer {
   // ---- forward ----
   server.tool(
     "forward",
-    "Forward an existing email to other recipients, optionally with a note above the forwarded content. The original attachments are forwarded too (set include_attachments=false to drop them); extra files can be added with attachments. Sends immediately.",
+    "Forward an existing email to other recipients. By default it carries the original text and attachments under the subject 'Fwd: ...', with body as a note on top. Set subject to use your own subject, and include_original_body=false to send only your own text (body) with the files. include_attachments=false drops the original files; to forward only some of them, also reference the wanted ones in attachments. Sends immediately.",
     {
       account: z.string().describe("Email address of the account the original message belongs to"),
       message_id: z.string().describe("The Gmail message ID to forward"),
       to: z.array(z.string()).min(1).describe("Recipient email addresses"),
       cc: z.array(z.string()).optional().describe("CC recipients"),
       bcc: z.array(z.string()).optional().describe("BCC recipients"),
-      body: z.string().optional().describe("Optional note to include above the forwarded message"),
+      subject: z
+        .string()
+        .optional()
+        .describe("Own subject instead of 'Fwd: <original subject>'; the forward then starts a new conversation"),
+      body: z
+        .string()
+        .optional()
+        .describe("Note above the forwarded message, or the whole text when include_original_body=false"),
+      include_original_body: z
+        .boolean()
+        .default(true)
+        .describe("Include the original message's text and its From/Date/Subject/To lines (default true)"),
       include_attachments: z
         .boolean()
         .default(true)
         .describe("Forward the original message's attachments (default true)"),
       attachments: attachmentsParam,
     },
-    async ({ account, message_id, to, cc, bcc, body, include_attachments, attachments }) => {
+    async ({ account, message_id, to, cc, bcc, subject, body, include_original_body, include_attachments, attachments }) => {
       const [email] = resolveAccounts(account);
       const gmail = await getGmailServiceForAccount(email);
-      const result = await gmail.forward(
-        message_id,
+      const result = await gmail.forward(message_id, {
         to,
-        body,
-        include_attachments,
-        toOutgoingAttachments(attachments) ?? [],
         cc,
-        bcc
-      );
+        bcc,
+        subject,
+        note: body,
+        includeOriginalBody: include_original_body,
+        includeAttachments: include_attachments,
+        extraAttachments: await toOutgoingAttachments(attachments, email),
+      });
       const n = result.attachmentsForwarded.length;
       return {
         content: [
@@ -683,7 +745,7 @@ function createMcpServer(): McpServer {
     async ({ account, to, cc, bcc, subject, body, reply_to_message_id, reply_all, attachments }) => {
       const [email] = resolveAccounts(account);
       const gmail = await getGmailServiceForAccount(email);
-      const files = toOutgoingAttachments(attachments);
+      const files = await toOutgoingAttachments(attachments, email);
 
       let draftMessage;
       if (reply_to_message_id) {
